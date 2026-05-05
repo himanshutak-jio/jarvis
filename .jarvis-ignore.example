@@ -1,0 +1,29 @@
+# .local-llm-ignore — exclude files from context scanning
+# Copy this file to your project root as  .local-llm-ignore
+# Format: one glob per line. # = comment. Trailing / = directory.
+
+# Generated / compiled output
+dist/
+build/
+*.min.js
+*.min.css
+*.bundle.js
+*.pb.go
+
+# Database migrations (usually too noisy)
+migrations/
+
+# Test fixtures and snapshots
+fixtures/
+__snapshots__/
+*.snap
+
+# Large data files
+*.csv
+*.json.gz
+*.parquet
+
+# Secrets (should never be scanned)
+secrets.py
+.env
+credentials.json

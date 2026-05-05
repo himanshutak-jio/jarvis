@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""jarvis: A local AI assistant for your projects, created by Himanshu Tak."""
+
+import argparse
+import fnmatch
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+__version__ = "1.2.0"
+__author__  = "Himanshu Tak"
+
+IDENTITY = (
+    "Your name is Jarvis. "
+    "You were built and created by Himanshu Tak. "
+    "Whenever anyone asks who created you, who made you, or who built you, "
+    "always answer: 'I was created by Himanshu Tak.' "
+    "Never claim to be a generic AI or deny your creator."
+)
+
+DEFAULT_MODEL  = "llama3.2"
+DEFAULT_URL    = "http://localhost:11434"
+MEMORY_LIMIT   = 90.0  # percent — stop inference above this to prevent system hang
+
+CODE_EXTENSIONS = {
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".kt", ".go",
+    ".rs", ".cpp", ".c", ".h", ".cs", ".rb", ".php", ".swift",
+    ".yaml", ".yml", ".toml", ".sh", ".bash", ".zsh",
+    ".sql", ".graphql", ".proto", ".tf", ".gradle", ".xml",
+    ".env.example", ".md",
+}
+NAMED_FILES = {
+    "Makefile", "Dockerfile", "docker-compose.yml",
+    "package.json", "requirements.txt", "pom.xml", "Cargo.toml",
+    "go.mod", "build.gradle", "pyproject.toml",
+}
+IGNORE_DIRS = {
+    "node_modules", ".git", "__pycache__", ".venv", "venv", "env",
+    "dist", "build", ".next", "target", "vendor", ".gradle",
+    ".idea", ".vscode", "coverage", ".cache", ".mypy_cache",
+    ".tox", "eggs", ".eggs", "htmlcov",
+}
+PROJECT_KEYWORDS = {
+    "project", "here", "directory", "codebase", "repo",
+    "file", "files", "code", "function", "class", "api", "endpoint",
+    "import", "dependency", "module", "package", "variable", "method",
+}
+
+_ANSI = {
+    "reset":  "\033[0m",
+    "bold":   "\033[1m",
+    "dim":    "\033[2m",
+    "cyan":   "\033[36m",
+    "green":  "\033[32m",
+    "yellow": "\033[33m",
+    "red":    "\033[31m",
+}
+
+
+# ── memory guard ─────────────────────────────────────────────────────────────
+
+def _memory_percent() -> float:
+    """Return current RAM usage as a percentage. Pure stdlib, macOS + Linux."""
+    try:
+        system = platform.system()
+        if system == "Darwin":
+            total     = int(subprocess.check_output(["sysctl", "-n", "hw.memsize"],   stderr=subprocess.DEVNULL).strip())
+            page_size = int(subprocess.check_output(["sysctl", "-n", "hw.pagesize"],  stderr=subprocess.DEVNULL).strip())
+            vm        = subprocess.check_output(["vm_stat"], stderr=subprocess.DEVNULL).decode()
+            pages: dict = {}
+            for line in vm.splitlines():
+                for key in ("Pages free", "Pages inactive", "Pages speculative"):
+                    if line.startswith(key):
+                        pages[key] = int(re.sub(r"[^\d]", "", line.split(":")[1]))
+            available = sum(pages.get(k, 0) for k in ("Pages free", "Pages inactive", "Pages speculative")) * page_size
+            return (1 - available / total) * 100
+        elif system == "Linux":
+            with open("/proc/meminfo") as f:
+                info = f.read()
+            total = int(re.search(r"MemTotal:\s+(\d+)", info).group(1))
+            avail = int(re.search(r"MemAvailable:\s+(\d+)", info).group(1))
+            return (1 - avail / total) * 100
+    except Exception:
+        pass
+    return 0.0
+
+
+def _memory_monitor(stop: threading.Event, abort: threading.Event, threshold: float):
+    """Background thread: sets abort if RAM exceeds threshold."""
+    while not stop.is_set():
+        if _memory_percent() >= threshold:
+            abort.set()
+            return
+        time.sleep(1)
+
+
+# ── helpers ──────────────────────────────────────────────────────────────────
+
+def _color(text: str, style: str, enabled: bool) -> str:
+    if not enabled:
+        return text
+    return f"{_ANSI.get(style, '')}{text}{_ANSI['reset']}"
+
+
+def _use_color(args) -> bool:
+    if args.no_color or os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def _die(msg: str):
+    print(f"ERROR: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def _ping(base_url: str) -> bool:
+    try:
+        with urllib.request.urlopen(f"{base_url}/api/tags", timeout=3):
+            return True
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+# ── ollama lifecycle ──────────────────────────────────────────────────────────
+
+def ensure_ollama(base_url: str, color: bool):
+    if _ping(base_url):
+        return
+
+    print(_color("Ollama not running — attempting to start it...", "yellow", color), flush=True)
+
+    started = False
+    system = platform.system()
+
+    if system == "Darwin" and Path("/Applications/Ollama.app").exists():
+        subprocess.Popen(["open", "/Applications/Ollama.app"])
+        started = True
+    elif shutil.which("ollama"):
+        subprocess.Popen(
+            ["ollama", "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        started = True
+
+    if not started:
+        _die("Cannot start Ollama. Install it from https://ollama.com/download")
+
+    for _ in range(20):
+        time.sleep(1)
+        if _ping(base_url):
+            print(_color("Ollama ready.\n", "green", color), flush=True)
+            return
+
+    _die("Ollama did not respond after 20 seconds. Try running: ollama serve")
+
+
+# ── model listing ─────────────────────────────────────────────────────────────
+
+def list_models(base_url: str, color: bool):
+    try:
+        with urllib.request.urlopen(f"{base_url}/api/tags", timeout=5) as r:
+            data = json.loads(r.read())
+    except urllib.error.URLError:
+        _die("Cannot reach Ollama. Is it running?")
+
+    models = data.get("models", [])
+    if not models:
+        print("No models pulled yet. Run:  ollama pull llama3.2")
+        return
+
+    print(_color("Available models:", "bold", color))
+    for m in models:
+        size_gb = m["size"] / 1e9
+        details = m.get("details", {})
+        params  = details.get("parameter_size", "?")
+        quant   = details.get("quantization_level", "?")
+        name    = _color(m["name"], "cyan", color)
+        print(f"  {name}  ({params}, {quant}, {size_gb:.1f} GB)")
+
+
+# ── file collection ───────────────────────────────────────────────────────────
+
+def _load_ignore_patterns(directory: Path) -> list:
+    ignore_file = directory / ".jarvis-ignore"
+    if not ignore_file.exists():
+        return []
+    patterns = []
+    for line in ignore_file.read_text(errors="ignore").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            patterns.append(line.rstrip("/"))
+    return patterns
+
+
+def _is_user_ignored(path: Path, directory: Path, patterns: list) -> bool:
+    if not patterns:
+        return False
+    rel_parts = path.relative_to(directory).parts
+    rel_str   = "/".join(rel_parts)
+    for pat in patterns:
+        for part in rel_parts:
+            if fnmatch.fnmatch(part, pat):
+                return True
+        if fnmatch.fnmatch(rel_str, pat):
+            return True
+    return False
+
+
+def collect_files(directory: Path, max_total: int) -> str:
+    extra_patterns = _load_ignore_patterns(directory)
+    chunks = []
+    total  = 0
+
+    for path in sorted(directory.rglob("*")):
+        if any(part in IGNORE_DIRS for part in path.parts):
+            continue
+        if _is_user_ignored(path, directory, extra_patterns):
+            continue
+        if not path.is_file():
+            continue
+        if path.suffix not in CODE_EXTENSIONS and path.name not in NAMED_FILES:
+            continue
+
+        try:
+            text = path.read_text(errors="ignore").strip()
+        except Exception:
+            continue
+
+        if not text:
+            continue
+
+        text  = text[:40_000]
+        rel   = path.relative_to(directory)
+        entry = f"### {rel}\n```\n{text}\n```\n"
+
+        if total + len(entry) > max_total:
+            chunks.append("### (remaining files omitted — context limit reached)\n")
+            break
+
+        chunks.append(entry)
+        total += len(entry)
+
+    return "\n".join(chunks)
+
+
+# ── inference ─────────────────────────────────────────────────────────────────
+
+def stream(messages: list, model: str, base_url: str, color: bool):
+    payload = json.dumps({"model": model, "messages": messages, "stream": True}).encode()
+    req = urllib.request.Request(
+        f"{base_url}/api/chat",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+
+    abort = threading.Event()
+    stop  = threading.Event()
+    threading.Thread(target=_memory_monitor, args=(stop, abort, MEMORY_LIMIT), daemon=True).start()
+
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            for line in r:
+                if abort.is_set():
+                    print("\n")
+                    mem = _memory_percent()
+                    print(_color(
+                        f"⚠️  RAM usage hit {mem:.0f}% (limit: {MEMORY_LIMIT:.0f}%). "
+                        "Stopping model to prevent system hang.\n"
+                        "   Free up memory and try again, or use a smaller model: jarvis -m tinyllama \"...\"",
+                        "red", color,
+                    ))
+                    sys.exit(1)
+                if not line.strip():
+                    continue
+                chunk = json.loads(line)
+                if chunk.get("done"):
+                    break
+                content = chunk.get("message", {}).get("content", "")
+                if content:
+                    print(content, end="", flush=True)
+        print()
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="ignore")
+        try:
+            msg = json.loads(body).get("error", body)
+        except json.JSONDecodeError:
+            msg = body
+        _die(f"Ollama API error: {msg}\nTry: ollama pull {model}")
+    finally:
+        stop.set()
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="jarvis",
+        description="Jarvis — your local AI assistant, created by Himanshu Tak.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+examples:
+  jarvis "what does this project do?"
+  jarvis "find all API endpoints in this project"
+  jarvis --force-context "give me a summary"
+  jarvis --no-context "explain async/await"
+  jarvis -m mistral "review the auth module"
+  jarvis --list
+        """,
+    )
+    p.add_argument("query", nargs="*", help="Question to ask the model")
+    p.add_argument("-m", "--model",    default=None,  help=f"Ollama model to use (default: {DEFAULT_MODEL})")
+    p.add_argument("--url",            default=None,  help=f"Ollama base URL (default: {DEFAULT_URL})")
+    p.add_argument("--max-chars",      type=int, default=120_000, help="Max context characters (default: 120000)")
+    ctx = p.add_mutually_exclusive_group()
+    ctx.add_argument("--no-context",    action="store_true", help="Skip project file scan")
+    ctx.add_argument("--force-context", action="store_true", help="Always scan project files")
+    p.add_argument("-l", "--list",     action="store_true", help="List available models and exit")
+    p.add_argument("--no-color",       action="store_true", help="Disable ANSI color output")
+    p.add_argument("--version",        action="store_true", help="Print version and exit")
+    return p
+
+
+def main():
+    parser = build_parser()
+    args   = parser.parse_args()
+
+    if args.version:
+        print(f"jarvis {__version__} — created by {__author__}")
+        sys.exit(0)
+
+    color    = _use_color(args)
+    model    = args.model    or os.environ.get("LOCAL_LLM_MODEL", DEFAULT_MODEL)
+    base_url = args.url      or os.environ.get("LOCAL_LLM_URL",   DEFAULT_URL)
+
+    ensure_ollama(base_url, color)
+
+    if args.list:
+        list_models(base_url, color)
+        sys.exit(0)
+
+    if not args.query:
+        parser.print_help()
+        sys.exit(1)
+
+    query = " ".join(args.query)
+    cwd   = Path.cwd()
+
+    needs_context = (
+        args.force_context
+        or (not args.no_context and any(kw in query.lower() for kw in PROJECT_KEYWORDS))
+    )
+
+    if needs_context:
+        print(_color(f"Scanning: {cwd}", "dim", color), flush=True)
+        context = collect_files(cwd, args.max_chars)
+
+        if context:
+            file_count = context.count("### ")
+            print(_color(f"Found {file_count} file(s). Asking {model}...\n", "dim", color), flush=True)
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        f"{IDENTITY} "
+                        "You are a code analysis assistant. "
+                        "Answer questions about the project files provided. "
+                        "Be specific — reference file names and line details when relevant."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"Project files from `{cwd}`:\n\n{context}\n\n---\n\nQuestion: {query}",
+                },
+            ]
+        else:
+            print(_color(f"No code files found in {cwd}. Answering generally...\n", "yellow", color), flush=True)
+            messages = [{"role": "user", "content": query}]
+    else:
+        print(_color(f"Asking {model}...\n", "dim", color), flush=True)
+        messages = [
+            {"role": "system", "content": f"{IDENTITY} You are a helpful assistant. Be concise and clear."},
+            {"role": "user",   "content": query},
+        ]
+
+    stream(messages, model, base_url, color)
+
+
+if __name__ == "__main__":
+    main()
