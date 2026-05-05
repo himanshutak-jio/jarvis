@@ -42,8 +42,8 @@ jarvis "which files handle authentication?"
 ## Quick Install
 
 ```bash
-git clone <repo-url> localLLM
-cd localLLM
+git clone https://github.com/himanshutak-jio/jarvis.git
+cd jarvis
 bash install.sh
 
 # Reload your shell to activate PATH:
@@ -131,7 +131,7 @@ export NO_COLOR=1                        # disable colors globally
 Create a `.jarvis-ignore` in your project root to exclude specific files or directories from the context scan. Format is one glob per line, `#` for comments.
 
 ```bash
-cp /path/to/localLLM/.jarvis-ignore.example .jarvis-ignore
+cp /path/to/jarvis/.jarvis-ignore.example .jarvis-ignore
 ```
 
 Example `.jarvis-ignore`:
