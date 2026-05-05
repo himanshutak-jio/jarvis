@@ -1,5 +1,7 @@
 # Jarvis
 
+[![GitHub Stars](https://img.shields.io/github/stars/himanshutak-jio/jarvis?style=social)](https://github.com/himanshutak-jio/jarvis)
+
 > Created by **Himanshu Tak**
 
 Ask a local LLM questions about any project from your terminal —
